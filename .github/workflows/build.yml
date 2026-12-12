@@ -1,34 +1,41 @@
-name: Build Fatblox APK with Buildozer
+name: Build Fatblox APK
 
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
+    branches: [main]
+
+permissions:
+  contents: write
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
 
-      - name: Unzip FatBlox_apk_repo.zip
+      - name: Unzip FatBlox_apk_repo.zip if present
         run: |
-          mkdir -p fatblox_src
-          unzip -q FatBlox_apk_repo.zip -d fatblox_src
-          ls -la fatblox_src
+          if [ -f "FatBlox_apk_repo.zip" ]; then
+            mkdir -p workdir
+            unzip -q FatBlox_apk_repo.zip -d workdir
+            SPEC=$(find workdir -name "buildozer.spec" | head -n 1)
+            test -n "$SPEC"
+            APP_DIR=$(dirname "$SPEC")
+            cp -rn "$APP_DIR"/. .
+          fi
+          ls -la
 
-      - name: Set title to Fatblox in buildozer.spec
+      - name: Set app title to Fatblox in buildozer.spec
         run: |
-          SPEC_PATH=$(find fatblox_src -name "buildozer.spec" | head -n 1)
-          test -n "$SPEC_PATH"
+          test -f buildozer.spec
           python3 - <<'EOF'
-          import os, re
+          import re
 
-          spec_path = os.environ["SPEC_PATH"]
-          with open(spec_path, "r", encoding="utf-8") as f:
+          with open("buildozer.spec", "r", encoding="utf-8") as f:
               text = f.read()
 
           new_text, count = re.subn(
@@ -44,42 +51,64 @@ jobs:
                   count=1,
               )
 
-          with open(spec_path, "w", encoding="utf-8") as f:
+          with open("buildozer.spec", "w", encoding="utf-8") as f:
               f.write(new_text)
           EOF
-        env:
-          SPEC_PATH: ${{ steps.build.outputs.spec_path }}
 
-      - name: Install system dependencies for Buildozer
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: System packages
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            git zip unzip openjdk-17-jdk python3-pip python3-setuptools \
-            autoconf libtool pkg-config zlib1g-dev libncurses5-dev \
-            libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
+            git zip unzip autoconf automake m4 libtool libtool-bin libltdl-dev \
+            pkg-config zlib1g-dev libncurses-dev cmake libffi-dev libssl-dev
 
-      - name: Install Buildozer and Cython
+      - name: Python tools
+        run: pip install --upgrade pip buildozer "cython==0.29.36" setuptools wheel
+
+      - name: Buildozer first pass (downloads SDK and NDK)
+        run: buildozer -v android debug || true
+
+      - name: Install stable build-tools
         run: |
-          python3 -m pip install --upgrade pip
-          pip install --user --upgrade buildozer cython==0.29.36
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          set +o pipefail
+          SDK="$HOME/.buildozer/android/platform/android-sdk"
+          SDKMANAGER=$(find "$SDK" -name "sdkmanager" -type f 2>/dev/null | head -n 1)
+          if [ -n "$SDKMANAGER" ]; then
+            chmod +x "$SDKMANAGER"
+            yes | "$SDKMANAGER" --sdk_root="$SDK" "build-tools;34.0.0" "platforms;android-33" "platform-tools"
+          else
+            echo "sdkmanager not found yet, continuing to buildozer..."
+          fi
 
-      - name: Build APK with Buildozer
+      - name: Build APK
         run: |
-          SPEC_PATH=$(find fatblox_src -name "buildozer.spec" | head -n 1)
-          PROJECT_DIR=$(dirname "$SPEC_PATH")
-          cd "$PROJECT_DIR"
+          buildozer -v android debug
+          APK_FILE=$(find bin -maxdepth 1 -name "*.apk" | head -n 1)
+          test -n "$APK_FILE"
+          cp "$APK_FILE" fatblox.apk
 
-          yes | buildozer android debug
-
-          APK_SRC=$(find bin -maxdepth 1 -name "*-debug.apk" | head -n 1)
-          test -n "$APK_SRC"
-          cp "$APK_SRC" "$GITHUB_WORKSPACE/fatblox.apk"
-
-      - name: Upload fatblox.apk
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: fatblox-apk
           path: fatblox.apk
           if-no-files-found: error
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}-${{ github.run_attempt }}
+          name: Fatblox build ${{ github.run_number }}
+          files: fatblox.apk
           
